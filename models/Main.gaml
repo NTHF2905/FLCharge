@@ -10,7 +10,7 @@
 //   6. Defines the GUI and headless experiment configurations
 // ============================================================
 
-model main
+model Main
 	
 import "Traffic.gaml" // Pulls in all species and global variables defined in Traffic.gaml
 
@@ -119,6 +119,26 @@ global {
 	int total_rush <- rush_taxis + rush_privates + rush_cars; // Grand total rush-hour vehicles
 
 	int motos <- 0; // Motorbike count (species removed; kept as a zero placeholder)
+	
+	reflex debug_fleet when: every(100 #cycle) {
+    write "[dbg] cycle " + cycle
+        + " | bot idle=" + length(chargerbot where (each.bot_state = "idle"))
+        + " disp=" + length(chargerbot where (each.bot_state = "dispatched"))
+        + " serv=" + length(chargerbot where (each.bot_state = "serving"))
+        + " ret=" + length(chargerbot where (each.bot_state = "returning"))
+        + " rech=" + length(chargerbot where (each.bot_state = "recharging"))
+        + " wait=" + length(chargerbot where (each.bot_state = "recharge_wait"))
+        + " | min_bat=" + (empty(chargerbot) ? 0.0 : min(chargerbot collect each.battery_level))
+        + " | EV robot_wait=" + length(elecar where (each.charge_mode = "robot_wait"))
+        + " robot_assigned=" + length(elecar where (each.charge_mode = "robot_assigned"))
+        + " robot_charging=" + length(elecar where (each.charge_mode = "robot_charging"))
+        + " | station heading=" + length(elecar where (each.charge_mode = "station_heading"))
+        + " queue=" + length(elecar where (each.charge_mode = "station_queue"))
+        + " charging=" + length(elecar where (each.charge_mode = "station_charging"))
+        + " | dispatch edge=" + edge_assignments + " fallback=" + local_fallback_assignments
+        + " | EV moving=" + length(elecar where (each.final_target != nil and !each.is_charging))
+        + " | ICE moving=" + length(car where (each.final_target != nil));
+	}
 
 
 	// ==========================================================
@@ -143,7 +163,7 @@ global {
 		// Debug: print names of all roads flagged as charge roads
 		loop r over: road {
 			if (r.chargeroad) {
-				write r.name;
+				if (verbose_log) { write r.name; }
 			}
 		}
 
@@ -324,6 +344,47 @@ global {
 		// temporary agents that will be removed at rush end.
 		create rush_hour_car number: new_number with: [location::one_of(buildings_type_1).location];
 	}
+	
+	// --- EV population management actions ---
+	action update_chargebot_population (int new_number){
+		int delta <- length(chargerbot) - new_number; // đếm số agent chargerbot hiện có, không phải biến int chargebots
+		if (delta > 0){
+			ask delta among chargerbot {do unregister; do die; }
+		} else if (delta < 0) {
+			create chargerbot number: -delta with: [
+				all_stations::all_stations,
+				location::one_of(all_stations).location
+			];
+			// bot_state đã mặc định "idle" trong khai báo thuộc tính của species, không cần set lại ở đây
+		}
+		
+	}
+	action update_taxi_population (int new_number) {
+		int delta <- length(taxi_ev) - new_number;
+		if (delta > 0) {
+			ask delta among taxi_ev { do unregister; do die; }
+		} else if (delta < 0) {
+			create taxi_ev number: -delta with: [all_stations::all_stations, use_chargerbot_dispatch::use_chargerbot_dispatch, location::one_of(buildings_type_1).location];
+			// Taxis are passed `all_stations` so they can independently select a charging station.
+		}
+	}
+
+	action update_private_population (int new_number) {
+		int delta <- length(private_ev) - new_number;
+		if (delta > 0) {
+			ask delta among private_ev { do unregister; do die; }
+		} else if (delta < 0) {
+			create private_ev number: -delta with: (all_stations::all_stations, use_chargerbot_dispatch::use_chargerbot_dispatch, location::one_of(buildings_type_1).location);
+		}
+	}
+
+	action update_rush_private_population (int new_number) {
+		create rush_hour_private number: new_number with: (all_stations::all_stations, use_chargerbot_dispatch::use_chargerbot_dispatch, location::one_of(buildings_type_1).location);
+	}
+
+	action update_rush_taxi_population (int new_number) {
+		create rush_hour_taxi number: new_number with: (all_stations::all_stations, use_chargerbot_dispatch::use_chargerbot_dispatch, location::one_of(buildings_type_1).location);
+	}
 
 	// ----------------------------------------------------------
 	// ACTION: create_all_station_list
@@ -402,7 +463,7 @@ global {
 	reflex rush_hour when: rush and have_rush {
 		end_start <- 0.0; // Reset the staggered-removal timer
 		if (length(rush_vehi) < total_rush) {
-			write 'ok'; // Debug: confirm rush vehicles are being created
+			if (verbose_log) { write 'ok'; } // Debug: confirm rush vehicles are being created
 			do update_rush_car_population(rush_cars);           // Create extra ICE cars
 			do update_rush_taxi_population(rush_taxis);         // Create extra taxi EVs
 			do update_rush_private_population(rush_privates);   // Create extra private EVs
@@ -437,7 +498,7 @@ global {
 				i         <- i + 1;              // Advance to next vehicle
 				end_start <- end_start + step / 30; // Schedule next removal
 			}
-			write rush_vehi; // Debug: print remaining rush vehicle list
+			if (verbose_log) { write rush_vehi; } // Debug: print remaining rush vehicle list
 		}
 	}
 
@@ -469,34 +530,6 @@ global {
 	}
 
 
-	// --- EV population management actions ---
-
-	action update_taxi_population (int new_number) {
-		int delta <- length(taxi_ev) - new_number;
-		if (delta > 0) {
-			ask delta among taxi_ev { do unregister; do die; }
-		} else if (delta < 0) {
-			create taxi_ev number: -delta with: [all_stations::all_stations, use_chargerbot_dispatch::use_chargerbot_dispatch, location::one_of(buildings_type_1).location];
-			// Taxis are passed `all_stations` so they can independently select a charging station.
-		}
-	}
-
-	action update_private_population (int new_number) {
-		int delta <- length(private_ev) - new_number;
-		if (delta > 0) {
-			ask delta among private_ev { do unregister; do die; }
-		} else if (delta < 0) {
-			create private_ev number: -delta with: (all_stations::all_stations, use_chargerbot_dispatch::use_chargerbot_dispatch, location::one_of(buildings_type_1).location);
-		}
-	}
-
-	action update_rush_private_population (int new_number) {
-		create rush_hour_private number: new_number with: (all_stations::all_stations, use_chargerbot_dispatch::use_chargerbot_dispatch, location::one_of(buildings_type_1).location);
-	}
-
-	action update_rush_taxi_population (int new_number) {
-		create rush_hour_taxi number: new_number with: (all_stations::all_stations, use_chargerbot_dispatch::use_chargerbot_dispatch, location::one_of(buildings_type_1).location);
-	}
 
 	// ==========================================================
 	// ACTION: update_road
@@ -566,6 +599,9 @@ experiment "Run me" type: gui {
 	float maximum_cycle_duration <- 0.2; // Cap simulation speed to 0.2 s per cycle (prevents UI freezing)
 
 	// --- Population sliders ---
+	parameter "Charger Bots" category: "Param" var: chargebots slider: true min: 10 max: 200 {
+		ask world {do update_chargebot_population(chargebots); }
+	}
 	parameter "Cars" category: "Param" var: cars slider: true min: 0 max: 2000 {
 		ask world { do update_car_population(cars); } // Live-update car count when slider moves
 	}
@@ -584,9 +620,20 @@ experiment "Run me" type: gui {
 		// Probability that a private EV with battery < 90% decides to charge at home
 	}
 	parameter "Use Chargerbot Dispatch" category: "Param" var: use_chargerbot_dispatch {
-		// true = elecar goi chargerbot di dong khi can sac; false = hanh vi cu (tu lai toi station)
-		// Bat/tat de so sanh A/B: he thong CMEI moi vs baseline fixed-station.
+		// true = xe dang do goi robot qua Edge; false = baseline: xe tu lai toi station
+		// khi SoC <= baseline_station_threshold. Bat/tat de so sanh A/B.
 	}
+
+	// --- Charging policy (robot vs station) ---
+	parameter "Station Required SoC (%)"  category: "Charging" var: station_required_threshold min: 0.0 max: 100.0;
+	parameter "Station Charge Target (%)" category: "Charging" var: station_charge_target_soc min: 0.0 max: 100.0;
+	parameter "Private Robot Request SoC (%)" category: "Charging" var: private_charge_request_threshold min: 0.0 max: 100.0;
+	parameter "Taxi Robot Request SoC (%)"    category: "Charging" var: taxi_charge_request_threshold min: 0.0 max: 100.0;
+	parameter "Taxi Wait Min (min)" category: "Charging" var: taxi_wait_min min: 0.0 max: 120.0;
+	parameter "Taxi Wait Max (min)" category: "Charging" var: taxi_wait_max min: 0.0 max: 120.0;
+	parameter "Edge Dispatch Fallback" category: "Charging" var: edge_dispatch_fallback;
+	parameter "Request Robot At Every Activity Stop" category: "Charging" var: request_at_activity_stops;
+	parameter "Verbose Console Log" category: "Charging" var: verbose_log;
 
 	// --- Speed parameters ---
 	parameter "Car Speed"     category: "Speed" var: car_speed     slider: true min: 0.0 max: 200.0 {}

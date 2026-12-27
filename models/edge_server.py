@@ -14,10 +14,14 @@ BỔ SUNG so với bản cũ:
   • BotMetrics theo dõi mỗi chargerbot: runtime, quãng đường,
     số xe phục vụ, số lần sạc, tổng thời gian sạc.
   • Protocol mở rộng:
-        GAMA → Edge : metrics_update, job_completed,
-                      recharge_start, recharge_end, metrics_query
-        Edge → GAMA : metrics_report
+        GAMA → Edge : dispatch_request, battery_check, metrics_update,
+                      job_completed, recharge_start, recharge_end, metrics_query
+        Edge → GAMA : dispatch_response, battery_decision, metrics_report
   • Reward tự suy ra từ delta metric giữa hai lần battery_check.
+  • PHÂN PHỐI ROBOT: xe đỗ gửi yêu cầu sạc; mỗi lượt GAMA gửi một
+    `dispatch_request` gồm các yêu cầu đang chờ + các robot rảnh, Edge
+    ghép cặp (xe pin thấp được xét trước, chọn robot gần và đủ pin) và
+    trả `dispatch_response` với danh sách {request_id, bot_id}.
 
 Chạy: python edge_server.py
 Thứ tự: cloud_server.py → edge_server.py → GAMA simulation
@@ -28,6 +32,7 @@ import socket
 import threading
 import json
 import time
+import math
 import os
 import random
 from collections import deque
@@ -59,9 +64,16 @@ CHECKPOINT_PATH = "edge_dqn.pt"
 
 # Rule-based fallback khi không có PyTorch
 BATTERY_LOW_THRESHOLD = 25.0
+BATTERY_HIGH_THRESHOLD = 95.0      # pin gần đầy: không có lý do quay về trạm
 MIN_SAFETY_MARGIN = 5.0
 
+# Phân phối robot (dispatch_request)
+BOT_MIN_DISPATCH_BATTERY = BATTERY_LOW_THRESHOLD  # robot pin <= mức này không nhận job mới
+BOT_RESERVE_BATTERY = MIN_SAFETY_MARGIN           # robot dừng sạc cho xe khi còn mức này
+
 lock = threading.Lock()
+dqn_lock = threading.RLock()       # Q-network/optimizer dùng chung cho mọi thread bot
+report_lock = threading.Lock()     # chỉ một lượt đồng bộ Cloud tại một thời điểm
 local_weights = [1.0, 1.0, 1.0, 1.0]
 weight_version = 0
 experience_buffer = []
@@ -376,43 +388,143 @@ def parse_json_stream(buffer: str):
     return messages, buffer[idx:]
 
 
+def send_json(conn: socket.socket, obj: dict):
+    """Gửi một message JSON tới GAMA.
+
+    Client TCP của GAMA (ClientService) đọc bằng BufferedReader.readLine(),
+    nên MỖI message phải kết thúc bằng '\\n'; thiếu ký tự này GAMA không bao giờ
+    nhận được phản hồi (has_more_message() luôn false).
+    """
+    conn.sendall((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+
+
+def metrics_snapshot(m: BotMetrics) -> dict:
+    return {
+        "cars_served": m.cars_served,
+        "total_distance_m": m.total_distance_m,
+        "recharge_count": m.recharge_count,
+    }
+
+
 # ============================================================
 # HANDLERS TỪNG LOẠI MESSAGE
 # ============================================================
-def handle_charge_request(msg: dict, conn: socket.socket):
-    features = msg.get("features", {})
+# Quyết định battery_check gần nhất của mỗi bot: bot vừa được bảo
+# "return_to_base" thì không đưa vào ghép cặp (GAMA sẽ đưa nó về trạm).
+bot_last_decision: dict[str, str] = {}
+dispatch_stats = {"batches": 0, "assigned": 0, "unassigned": 0}
+
+
+def _f(d: dict, key: str, default: float) -> float:
+    try:
+        return float(d.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def assign_bots(requests: list, bots: list, weights: list):
+    """Ghép yêu cầu sạc với robot rảnh (greedy).
+
+    - Yêu cầu được xét theo mức khẩn: pin xe thấp trước, chờ lâu trước.
+    - Với mỗi yêu cầu, chọn robot có điểm cao nhất:
+          w0 * 1/khoảng_cách_km + w1 * mức_đủ_năng_lượng
+      (mức_đủ_năng_lượng = năng lượng robot có thể cho / năng lượng xe cần, tối đa 1).
+    - Robot pin <= BOT_MIN_DISPATCH_BATTERY hoặc vừa được bảo về trạm thì bỏ qua.
+    Trả về (assignments, unassigned_ids, samples).
+    """
+    w = (list(weights) + [1.0, 1.0, 1.0, 1.0])[:4]
+    available = [
+        b for b in bots
+        if _f(b, "battery", 0.0) > BOT_MIN_DISPATCH_BATTERY
+        and bot_last_decision.get(str(b.get("bot_id"))) != "return_to_base"
+    ]
+    ordered = sorted(
+        requests,
+        key=lambda r: (_f(r, "battery", 100.0), -_f(r, "wait_cycles", 0.0)),
+    )
+
+    assignments, unassigned, samples = [], [], []
+    for r in ordered:
+        rid = r.get("request_id")
+        if not available:
+            unassigned.append(rid)
+            continue
+        rx, ry = _f(r, "x", 0.0), _f(r, "y", 0.0)
+        needed = max(_f(r, "target_soc", 100.0) - _f(r, "battery", 0.0), 1.0)
+
+        def score_of(b):
+            dist_km = math.hypot(_f(b, "x", 0.0) - rx, _f(b, "y", 0.0) - ry) / 1000.0
+            proximity = 1.0 / max(dist_km, 0.1)
+            energy_fit = min(max(_f(b, "battery", 0.0) - BOT_RESERVE_BATTERY, 0.0) / needed, 1.0)
+            return w[0] * proximity + w[1] * energy_fit, dist_km, energy_fit
+
+        best = max(available, key=lambda b: score_of(b)[0])
+        available.remove(best)
+        score, dist_km, energy_fit = score_of(best)
+        urgency = 1.0 - _f(r, "battery", 100.0) / 100.0
+        wait_factor = min(_f(r, "wait_cycles", 0.0) / 60.0, 1.0)
+        assignments.append({
+            "request_id": rid,
+            "bot_id": str(best.get("bot_id")),
+            "distance_km": round(dist_km, 3),
+        })
+        samples.append({
+            "features": {"distance": dist_km, "energy_fit": energy_fit,
+                         "urgency": urgency, "wait": wait_factor},
+            "score": score + w[2] * urgency + w[3] * wait_factor,
+        })
+    return assignments, unassigned, samples
+
+
+def handle_dispatch_request(msg: dict, conn: socket.socket):
+    """Edge phân phối robot cho các xe đang đỗ và yêu cầu sạc."""
+    requests = list(msg.get("requests") or [])
+    bots = list(msg.get("idle_bots") or [])
+
+    for b in bots:
+        m = get_or_create_metrics(str(b.get("bot_id", "unknown")))
+        m.current_battery = _f(b, "battery", m.current_battery)
+        m.state = "idle"
+
     with lock:
         w = list(local_weights)
-    distance = max(features.get("distance", 1.0), 0.1)
-    slot_ratio = features.get("slot_ratio", 0.5)
-    queue_len = max(features.get("queue_len", 1), 1)
-    price_factor = features.get("price_factor", 1.0)
-    score = (w[0] * (1.0 / distance) + w[1] * slot_ratio
-             + w[2] * (1.0 / queue_len) + w[3] * price_factor)
+    assignments, unassigned, samples = assign_bots(requests, bots, w)
 
-    response = {
-        "type": "charge_response",
-        "request_id": msg.get("request_id"),
-        "target_station_id": msg.get("candidate_station_id", "CS_UNKNOWN"),
-        "score": score,
-    }
-    conn.sendall(json.dumps(response).encode("utf-8"))
+    for a in assignments:
+        get_or_create_metrics(a["bot_id"]).state = "dispatched"
 
-    with lock:
-        experience_buffer.append({"features": features, "score": score})
-        should_report = len(experience_buffer) >= REPORT_EVERY_N_REQUESTS
-    if should_report:
-        threading.Thread(target=report_to_cloud, daemon=True).start()
+    send_json(conn, {
+        "type": "dispatch_response",
+        "batch_id": msg.get("batch_id"),
+        "assignments": assignments,
+        "unassigned": unassigned,
+    })
+
+    dispatch_stats["batches"] += 1
+    dispatch_stats["assigned"] += len(assignments)
+    dispatch_stats["unassigned"] += len(unassigned)
+    if assignments:
+        print(f"[edge] dispatch {msg.get('batch_id')}: "
+              f"{len(requests)} yêu cầu, {len(bots)} robot rảnh -> "
+              f"giao {len(assignments)}, chờ {len(unassigned)}")
+
+    if samples:
+        with lock:
+            experience_buffer.extend(samples)
+            should_report = len(experience_buffer) >= REPORT_EVERY_N_REQUESTS
+        if should_report:
+            threading.Thread(target=report_to_cloud, daemon=True).start()
 
 
 def handle_battery_check(msg: dict, conn: socket.socket):
     """Quyết định continue/return_to_base bằng DQN + cập nhật transition."""
     bot_id = msg.get("bot_id", "unknown")
     m = get_or_create_metrics(bot_id)
-    m.last_seen = time.time()
+    now = time.time()
+    elapsed = max(now - m.last_seen, 0.0)
+    m.last_seen = now
     m.current_battery = msg.get("battery_level", 100.0)
-    m.time_since_last_recharge += max(
-        time.time() - (m.last_seen or time.time()), 0.0)
+    m.time_since_last_recharge += elapsed
 
     state_vec = build_state_vector(msg, m)
 
@@ -421,31 +533,58 @@ def handle_battery_check(msg: dict, conn: socket.socket):
         prev = bot_transitions.get(bot_id)
     if prev is not None:
         reward = compute_reward(prev, m, m.current_battery)
-        done = (m.current_battery >= 99.0 and m.state == "recharging")
-        dqn.store(prev["state"], prev["action"], reward, state_vec, done)
-        dqn.train_step()
+        # Một "episode" kết thúc khi bot vừa tự sạc đầy xong.
+        done = (m.recharge_count > prev["metrics"]["recharge_count"]
+                and m.current_battery >= 99.0)
+        with dqn_lock:
+            dqn.store(prev["state"], prev["action"], reward, state_vec, done)
+            dqn.train_step()
 
-    # -- Chọn action mới
-    action = dqn.select_action(state_vec)
+        # Battery/DQN transition cũng là một mẫu cục bộ; khi đủ mẫu,
+        # Edge gửi cập nhật mô hình lên Cloud để FedAvg (không gửi replay buffer).
+        with lock:
+            experience_buffer.append({"features": {"source": "battery_check"}, "score": reward})
+            should_report = len(experience_buffer) >= REPORT_EVERY_N_REQUESTS
+        if should_report:
+            threading.Thread(target=report_to_cloud, daemon=True).start()
+
+    # -- Chọn action mới: ưu tiên an toàn pin trước DQN
+    battery = max(0.0, min(100.0, float(m.current_battery)))
+
+    if battery <= 0.0:
+        # Pin cạn: tuyệt đối không cho tiếp tục nhiệm vụ
+        action = 1
+        print(f"[edge] SAFETY: bot={bot_id} pin={battery:.1f}% "
+            "-> bắt buộc return_to_base")
+    elif battery <= BATTERY_LOW_THRESHOLD:
+        # Pin thấp: không cho DQN khám phá bằng hành động continue
+        action = 1
+    elif battery >= BATTERY_HIGH_THRESHOLD:
+        # Pin gần đầy: quay về trạm là vô nghĩa (tránh vòng lặp về trạm liên tục)
+        action = 0
+    else:
+        with dqn_lock:
+            action = dqn.select_action(state_vec)
+
+    # -- Lưu (state, action) hiện tại; lần battery_check sau sẽ dùng để tính
+    #    reward và tạo transition (s, a, r, s'). THIẾU BƯỚC NÀY thì `prev` luôn
+    #    là None → DQN không bao giờ có mẫu, không train, không báo cáo Cloud.
     with transition_lock:
         bot_transitions[bot_id] = {
             "state": state_vec,
             "action": action,
-            "timestamp": time.time(),
-            "metrics": {
-                "cars_served": m.cars_served,
-                "total_distance_m": m.total_distance_m,
-                "recharge_count": m.recharge_count,
-            },
+            "metrics": metrics_snapshot(m),
+            "timestamp": now,
         }
 
     decision = "continue" if action == 0 else "return_to_base"
+    bot_last_decision[bot_id] = decision
     response = {
         "type": "battery_decision",
         "request_id": msg.get("request_id"),
         "action": decision,
     }
-    conn.sendall(json.dumps(response).encode("utf-8"))
+    send_json(conn, response)
     print(f"[edge] battery_check bot={bot_id} "
           f"battery={m.current_battery:.1f}% state={m.state} -> {decision}")
 
@@ -460,10 +599,14 @@ def handle_metrics_update(msg: dict):
 
 
 def handle_job_completed(msg: dict):
+    """Kết thúc một lượt phục vụ. `reason` cho biết vì sao robot dừng:
+    target_reached | departure (xe phải đi) | bot_low_battery | station_priority
+    | client_lost. Chỉ tính là đã phục vụ khi robot thực sự truyền năng lượng."""
     bot_id = msg.get("bot_id", "unknown")
     m = get_or_create_metrics(bot_id)
-    m.cars_served += 1
-    m.jobs_in_session += 1
+    if _f(msg, "energy_delivered", 1.0) > 0.0:
+        m.cars_served += 1
+        m.jobs_in_session += 1
 
 
 def handle_recharge_start(msg: dict):
@@ -485,6 +628,7 @@ def handle_recharge_end(msg: dict):
     m.time_since_last_recharge = 0.0
     m.jobs_in_session = 0
     m.state = "idle"
+    bot_last_decision[bot_id] = "continue"
 
 
 def handle_metrics_query(msg: dict, conn: socket.socket):
@@ -500,16 +644,17 @@ def handle_metrics_query(msg: dict, conn: socket.socket):
         "type": "metrics_report",
         "request_id": msg.get("request_id"),
         "dqn": dqn.stats(),
+        "dispatch": dict(dispatch_stats),
         "bots": report,
     }
-    conn.sendall(json.dumps(response).encode("utf-8"))
+    send_json(conn, response)
 
 
 # ============================================================
 # DISPATCHER
 # ============================================================
 HANDLERS_WITH_CONN = {
-    "charge_request": handle_charge_request,
+    "dispatch_request": handle_dispatch_request,
     "battery_check": handle_battery_check,
     "metrics_query": handle_metrics_query,
 }
@@ -549,7 +694,28 @@ def handle_gama_client(conn: socket.socket, addr):
 # ĐỒNG BỘ CLOUD
 # ============================================================
 def report_to_cloud():
-    global local_weights, weight_version, experience_buffer
+    # Nhiều thread bot có thể cùng kích hoạt báo cáo; chỉ cho một lượt chạy,
+    # các mẫu đến sau sẽ được gửi ở lượt kế tiếp.
+    if not report_lock.acquire(blocking=False):
+        return
+    try:
+        _report_to_cloud()
+    finally:
+        report_lock.release()
+
+
+def _dqn_param_norm() -> float:
+    if not TORCH_AVAILABLE:
+        return 0.0
+    with dqn_lock, torch.no_grad():
+        return float(sum(p.double().pow(2).sum() for p in dqn.q.parameters()) ** 0.5)
+
+
+_last_sync_norm = None
+
+
+def _report_to_cloud():
+    global local_weights, weight_version, experience_buffer, _last_sync_norm
 
     with lock:
         buffered = experience_buffer
@@ -560,7 +726,11 @@ def report_to_cloud():
 
     # Đính kèm snapshot metric + DQN stats để cloud theo dõi sức khoẻ
     with metrics_lock:
-        metrics_snapshot = [m.to_report() for m in metrics_by_bot.values()]
+        bot_reports = [m.to_report() for m in metrics_by_bot.values()]
+
+    with dqn_lock:
+        dqn_stats = dqn.stats()
+        local_sd = serialize_state_dict(dqn.q.state_dict()) if TORCH_AVAILABLE else {}
 
     report = {
         "type": "edge_report",
@@ -568,32 +738,78 @@ def report_to_cloud():
         "n_samples": len(buffered),
         "avg_score": sum(e["score"] for e in buffered) / len(buffered),
         "local_weights": local_weights,
-        "dqn_stats": dqn.stats(),
-        "bot_metrics": metrics_snapshot,
-        "dqn_state_dict": serialize_state_dict(dqn.q.state_dict()),   # ← THÊM DÒNG NÀY
+        "dqn_stats": dqn_stats,
+        "bot_metrics": bot_reports,
+        "dqn_state_dict": local_sd,
     }
 
     try:
-        with socket.create_connection((CLOUD_HOST, CLOUD_PORT), timeout=5) as s:
-            s.sendall(json.dumps(report).encode("utf-8"))
-            raw = s.recv(65536).decode("utf-8")
-            messages, _ = parse_json_stream(raw)
+        with socket.create_connection(
+            (CLOUD_HOST, CLOUD_PORT), timeout=15
+        ) as s:
+            # Gui JSON co dau ket thuc newline
+            payload = json.dumps(
+                report, separators=(",", ":")
+            ) + "\n"
+
+            s.sendall(payload.encode("utf-8"))
+
+            # Doc du den khi nhan du phan hoi JSON
+            response_buffer = bytearray()
+
+            while len(response_buffer) < (1 << 20):
+                chunk = s.recv(
+                    min(65536, (1 << 20) - len(response_buffer))
+                )
+
+                if not chunk:
+                    break
+
+                response_buffer.extend(chunk)
+
+                if b"\n" in response_buffer:
+                    break
+
+            if not response_buffer:
+                raise ConnectionError("Cloud dong ket noi ma khong gui phan hoi")
+
+            raw = bytes(response_buffer).split(b"\n", 1)[0]
+
+            try:
+                update_message = json.loads(raw.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                raise ValueError(f"Phan hoi JSON tu Cloud khong hop le: {e}")
+
+            messages = [update_message]
             for update in messages:
                 if update.get("type") == "weight_update":
                     with lock:
                         local_weights = update["weights"]
                         weight_version = update["version"]
-                    print(f"[edge] weights updated -> v{weight_version}: {local_weights}")
+                    # Lưu ý: scoring weights (4 chiều) hiện là hằng số, không có
+                    # bước học cục bộ nên FedAvg của chúng luôn ra [1,1,1,1].
+                    # Phần được huấn luyện thật sự là Q-network của DQN (bên dưới).
+                    print(f"[edge] scoring weights v{weight_version}: {local_weights}")
 
-                    # ← THÊM ĐOẠN NÀY
                     sd = update.get("dqn_state_dict")
                     if sd and TORCH_AVAILABLE:
                         try:
-                            dqn.q.load_state_dict(deserialize_state_dict(sd))
-                            dqn.q_target.load_state_dict(dqn.q.state_dict())
+                            norm_before = _dqn_param_norm()
+                            with dqn_lock:
+                                dqn.q.load_state_dict(deserialize_state_dict(sd))
+                                dqn.q_target.load_state_dict(dqn.q.state_dict())
+                                dqn._save_checkpoint()
+                            norm_after = _dqn_param_norm()
+                            delta = (norm_after - _last_sync_norm
+                                     if _last_sync_norm is not None else 0.0)
+                            _last_sync_norm = norm_after
                             print(f"[edge] DQN global model loaded "
                                   f"(dqn_v{update.get('dqn_version')}, "
-                                  f"n_edges={update.get('n_edges')})")
+                                  f"n_edges={update.get('n_edges')}, "
+                                  f"steps={dqn_stats['steps']}, "
+                                  f"avg_loss={dqn_stats['avg_loss']}, "
+                                  f"|θ|={norm_after:.4f}, "
+                                  f"Δ|θ| từ lần sync trước={delta:+.5f})")
                         except (RuntimeError, KeyError) as e:
                             print(f"[edge] không nạp được global DQN: {e}")
     except (ConnectionRefusedError, socket.timeout, OSError) as e:

@@ -6,11 +6,12 @@
 //          charging stations, and buildings are all declared here.
 // ============================================================
 
-model traffic // Declares the model name; imported by main.gaml via `import "Traffic.gaml"`
+model traffic_cmei // Unique name: the project root also has Traffic.gaml / Traffic_annotated.gaml declaring `model traffic`,
+                   // and GAMA's editor mixes up imported symbols when two models share a name. Imported by Main.gaml via `import "Traffic.gaml"`.
 
 global {
 	// --- Time & simulation step ---
-	float step <- 1.0 #m; // Each simulation step represents 1 simulated minute (#m = minute unit in GAMA)
+	float step <- 1.0 #m; // Each simulation step represents 1 simulated minute (#mn = minute unit in GAMA)
 
 	// --- Agent type constants (string tags for distinguishing vehicle kinds) ---
 	string BOT <- "chargerbot"; // Tag for charger robots (combined with edge servers)
@@ -45,8 +46,38 @@ global {
 	float proba_charge_home <- 0.0; // Legacy home-charging probability; mobile charging is the default
 	float private_charge_request_threshold <- 80.0; // Private EV requests a chargerbot when parked below this SoC
 	float private_charge_target_soc <- 100.0; // Private EV charge target; service may continue until departure
+	bool  request_at_activity_stops <- true;  // Private EV parked at work / eating / leisure requests a robot whatever its SoC
+	float activity_request_margin   <- 2.0;   // ...unless it is already within this many % of private_charge_target_soc
+	bool  verbose_log <- false;               // true = print per-trip / per-step debug lines (very noisy)
 	float taxi_charge_request_threshold <- 30.0; // Taxi checks/requests charging after drop-off below this SoC
-	float taxi_charge_target_soc <- 70.0; // Taxi target SoC before it can accept the next trip
+	float taxi_charge_target_soc <- 70.0; // Taxi target SoC for a robot/station charging session
+
+	// --- Station priority ---
+	// EVs at or below this SoC must use a fixed charging_station (not a robot):
+	// robots only do opportunistic top-ups for parked EVs, which relieves the stations.
+	float station_required_threshold <- 20.0;
+	float station_charge_target_soc  <- 80.0; // Station sessions stop here (frees the port sooner)
+	float baseline_station_threshold <- 30.0; // Used when use_chargerbot_dispatch = false (A/B baseline)
+	float ev_battery_capacity_kwh    <- 60.0; // Converts port kW into SoC % gained per step at a station
+
+	// --- Parking dwell (how long a vehicle stays parked before it must move) ---
+	float taxi_wait_min    <- 2.0;  // minutes a taxi waits for its next booking after a drop-off
+	float taxi_wait_max    <- 15.0;
+	float rush_dwell_min   <- 30.0; // minutes a rush-hour private EV stays at a destination
+	float rush_dwell_max   <- 120.0;
+
+	// --- Edge-side robot dispatch ---
+	// Parked EVs register here; each cycle the world sends one dispatch_request
+	// (pending requests + idle bots) to the Edge, which answers with the
+	// robot assignments (dispatch_response).
+	map<string, elecar> pending_charge_requests <- [];
+	string dispatch_batch_in_flight <- nil;   // batch_id awaiting an Edge answer
+	int    dispatch_sent_cycle <- -1;
+	int    dispatch_timeout_cycles <- 10;     // Edge silent this long -> batch dropped
+	bool   edge_dispatch_fallback <- true;    // true: after a timeout, assign nearest idle bot locally
+	int    edge_assignments <- 0;             // robots assigned by the Edge
+	int    local_fallback_assignments <- 0;   // robots assigned by the local fallback
+
 
 	// --- Vehicle speed ranges (randomised at global init, used as species max_speed) ---
 	float bot_speed <- rnd(6.0, 7.0);
@@ -91,6 +122,119 @@ global {
 	list<building> buildings_type_1; // Residential buildings (type 1) — spawn/home locations for vehicles
 	list<building> buildings_type_2; // Workplace buildings (type 2) — destinations for work commuters
 	list<building> buildings_type_3; // Commercial/food/entertainment buildings (type 3) — leisure destinations
+
+	// ==========================================================
+	// Edge-side robot dispatch (declared after all global variables)
+	// ==========================================================
+	reflex edge_dispatch when: !empty(pending_charge_requests) {
+		// Drop requests whose EV died or no longer waits for a robot.
+		loop rid over: copy(pending_charge_requests.keys) {
+			elecar ev <- pending_charge_requests[rid];
+			bool keep <- false;
+			if (ev != nil) {
+				if (!dead(ev)) {
+					keep <- (ev.charge_mode = "robot_wait");
+				}
+			}
+			if (!keep) {
+				remove key: rid from: pending_charge_requests;
+			}
+		}
+
+		if (dispatch_batch_in_flight != nil) {
+			if ((cycle - dispatch_sent_cycle) >= dispatch_timeout_cycles) {
+				write "[DISPATCH] Edge khong phan hoi batch " + dispatch_batch_in_flight
+					+ (edge_dispatch_fallback ? " -> phan cong cuc bo" : " -> gui lai");
+				dispatch_batch_in_flight <- nil;
+				if (edge_dispatch_fallback) {
+					do local_dispatch;
+				}
+			}
+		} else if (!empty(pending_charge_requests) and !empty(chargerbot)) {
+			list<chargerbot> idle_bots <- chargerbot where (each.bot_state = "idle");
+			if (!empty(idle_bots)) {
+				list<map<string, unknown>> req_list <- [];
+				loop pev over: pending_charge_requests.values {
+					map<string, unknown> r <- [
+						"request_id"::pev.charge_request_id,
+						"vehicle_id"::pev.name,
+						"vehicle_type"::((pev is taxi_ev) ? "taxi_ev" : "private_ev"),
+						"battery"::pev.battery_level,
+						"target_soc"::pev.charge_target_soc,
+						"wait_cycles"::(cycle - pev.request_cycle),
+						"x"::pev.location.x,
+						"y"::pev.location.y
+					];
+					req_list << r;
+				}
+				list<map<string, unknown>> bot_list <- [];
+				loop b over: idle_bots {
+					map<string, unknown> bm <- [
+						"bot_id"::string(int(b)),
+						"battery"::b.battery_level,
+						"x"::b.location.x,
+						"y"::b.location.y
+					];
+					bot_list << bm;
+				}
+				string bid <- "dsp_" + string(cycle);
+				map<string, unknown> payload <- [
+					"type"::"dispatch_request",
+					"batch_id"::bid,
+					"requests"::req_list,
+					"idle_bots"::bot_list
+				];
+				// The GAMA tcp_client socket is shared by all chargerbots: any bot can send.
+				ask first(chargerbot) {
+					do send_edge(payload);
+				}
+				dispatch_batch_in_flight <- bid;
+				dispatch_sent_cycle <- cycle;
+			}
+		}
+	}
+
+	// Called by whichever chargerbot reads the Edge's dispatch_response.
+	// Assignments are re-validated: the EV must still be waiting and the bot still idle.
+	action apply_dispatch_response (map resp) {
+		if (dispatch_batch_in_flight != nil and string(resp["batch_id"]) = dispatch_batch_in_flight) {
+			dispatch_batch_in_flight <- nil;
+			list assigns <- list(resp["assignments"]);
+			loop a over: assigns {
+				map am <- map(a);
+				string rid <- string(am["request_id"]);
+				string bot_key <- string(am["bot_id"]);
+				elecar ev <- pending_charge_requests[rid];
+				chargerbot b <- chargerbot first_with (string(int(each)) = bot_key);
+				if (ev != nil and b != nil) {
+					if (!dead(ev) and !dead(b)) {
+						if (ev.charge_mode = "robot_wait" and b.bot_state = "idle") {
+							ask b {
+								do dispatch_to(ev);
+							}
+							edge_assignments <- edge_assignments + 1;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Fallback when the Edge does not answer: nearest idle bot, most urgent EV first.
+	action local_dispatch {
+		list<chargerbot> idle_bots <- chargerbot where (each.bot_state = "idle" and each.battery_level > 25.0);
+		list<elecar> reqs <- (pending_charge_requests.values where (each.charge_mode = "robot_wait")) sort_by (each.battery_level);
+		loop ev over: reqs {
+			if (!empty(idle_bots)) {
+				chargerbot b <- idle_bots with_min_of (each distance_to ev);
+				remove b from: idle_bots;
+				ask b {
+					do dispatch_to(ev);
+				}
+				local_fallback_assignments <- local_fallback_assignments + 1;
+			}
+		}
+	}
 }
 
 
@@ -147,8 +291,49 @@ species charging_station {
 	string name;    // Identifier used in charts and CSV exports (read from shapefile attribute "temp_name")
 	string Address; // Human-readable address (read from shapefile attribute "Name")
 
-	int vehicle_waited   <- 0; // Total chargerbots that ever entered the waiting queue at this station
-	int vehicle_charged  <- 0; // Total chargerbots that started an active charge session here
+	int vehicle_waited   <- 0; // Total vehicles (bots + EVs) that ever entered the waiting queue at this station
+	int vehicle_charged  <- 0; // Total vehicles (bots + EVs) that started an active charge session here
+
+	// --- EVs that must charge here (SoC <= station_required_threshold) ---
+	list<elecar>      ev_charging  <- [];  // EVs currently occupying a port
+	map<elecar, int>  ev_port_rate <- [];  // port rate (kW) held by each charging EV
+	list<elecar>      ev_queue     <- [];  // EVs waiting for a port, FIFO
+
+	action ev_start (elecar ev, int rate) {
+		do occupy_port(rate);
+		remove ev from: ev_queue;
+		ev_charging << ev;
+		ev_port_rate[ev] <- rate;
+		vehicle_charged <- vehicle_charged + 1;
+	}
+
+	action ev_enqueue (elecar ev) {
+		if (!(ev in ev_queue)) {
+			ev_queue << ev;
+			vehicle_waited <- vehicle_waited + 1;
+		}
+	}
+
+	action ev_stop (elecar ev) {
+		if (ev in ev_charging) {
+			do release_port(ev_port_rate[ev]);
+			remove key: ev from: ev_port_rate;
+			remove ev from: ev_charging;
+			served_customer <- served_customer + 1;
+		}
+		remove ev from: ev_queue;
+	}
+
+	// An EV may die while queued/charging (rush-hour cleanup, population slider):
+	// free its port so the station does not leak capacity.
+	reflex cleanup_dead_evs when: !empty(ev_charging) or !empty(ev_queue) {
+		loop ev over: ev_charging where (dead(each)) {
+			do release_port(ev_port_rate[ev]);
+			remove key: ev from: ev_port_rate;
+		}
+		ev_charging <- ev_charging where (!dead(each));
+		ev_queue <- ev_queue where (!dead(each));
+	}
 
 
 	aspect base {
@@ -255,13 +440,16 @@ species charging_station {
 		// Every step, if there are vehicles in the queue:
 		// 1. Adds a batch increment to total_waiting_time proportional to queue length.
 		// 2. Increments each waiting vehicle's individual waiting_time counter.
-		if (!empty(waiting_queue)) {
-			float current_waiting_time <- length(waiting_queue) * step / 60;
+		if (!empty(waiting_queue) or !empty(ev_queue)) {
+			float current_waiting_time <- (length(waiting_queue) + length(ev_queue)) * step / 60;
 			// length × step/60 converts to hours: e.g. 3 vehicles × 1 min/step ÷ 60 = 0.05 h
 			total_waiting_time <- total_waiting_time + current_waiting_time;
 
 			ask waiting_queue {
 				waiting_time <- waiting_time + step; // Each queued vehicle accrues raw minute-steps of wait
+			}
+			ask ev_queue {
+				waiting_time <- waiting_time + step;
 			}
 		}
 	}
@@ -273,13 +461,18 @@ species charging_station {
 			float current_charging_time <- length(charging_vehicles) * electrical_consumption;
 			power_consumed <- power_consumed + current_charging_time;
 		}
+		if (!empty(ev_port_rate)) {
+			// EVs draw their port's rate: kW × 1 min per step = kW / 60 kWh
+			power_consumed <- power_consumed + sum(ev_port_rate.values) / 60.0;
+		}
 	}
 
 	reflex update_charging_time {
 		// Accumulates total charging time in hours, and also increments
-		// each active vehicle's own charging_time counter (in raw steps).
-		if (!empty(charging_vehicles)) {
-			float current_charging_time <- length(charging_vehicles) * step / 60;
+		// each active chargerbot's own charging_time counter (in raw steps).
+		// EVs count their own charging_time in elecar.charging.
+		if (!empty(charging_vehicles) or !empty(ev_charging)) {
+			float current_charging_time <- (length(charging_vehicles) + length(ev_charging)) * step / 60;
 			total_charging_time <- total_charging_time + current_charging_time;
 
 			ask charging_vehicles {
@@ -599,8 +792,7 @@ species rush_hour_car parent: car {
 			target <- temp_target;
 			temp_target <- nil;
 		}
-		write target.location;             // Debug: log destination coordinate
-		write target.closest_intersection; // Debug: log target intersection
+		if (verbose_log) { write target.location; write target.closest_intersection; }
 		location <- (intersection closest_to self).location; // Snap to nearest intersection before pathing
 		do compute_path graph: road_network target: target.closest_intersection;
 	}
@@ -630,7 +822,18 @@ species rush_hour_private parent: private_ev {
 		draw my_icon size: 2 * size;
 	}
 
-	reflex choose_path when: final_target = nil and !needs_charging and !is_parked and !chargerbot_requested and day_start_time {
+	reflex choose_path when: final_target = nil and !needs_charging and !is_parked and charge_mode = "none" and day_start_time {
+		do select_target_path;
+	}
+
+	// Stay parked for a random dwell, then leave. Leaving ends any robot
+	// charging service (see elecar.depart_destination).
+	action plan_dwell {
+		park_until <- simulation_hour + rnd(rush_dwell_min, rush_dwell_max) / 60.0;
+	}
+
+	reflex leave_after_dwell when: is_parked and !needs_charging and day_start_time and park_until >= 0 and simulation_hour >= park_until {
+		park_until <- -1.0;
 		do select_target_path;
 	}
 
@@ -644,13 +847,12 @@ species rush_hour_private parent: private_ev {
 			target <- temp_target;
 			temp_target <- nil;
 		}
-		write target.location;
-		write target.closest_intersection;
+		if (verbose_log) { write target.location; write target.closest_intersection; }
 		location <- (intersection closest_to self).location;
 		do compute_path graph: road_network target: target.closest_intersection;
 	}
 
-	reflex go_home when: (day_end_time) {
+	reflex go_home when: day_end_time and target != home and !needs_charging {
 		target <- home;
 		do compute_path graph: road_network target: target.closest_intersection;
 	}
@@ -673,7 +875,7 @@ species rush_hour_taxi parent: taxi_ev {
 		draw my_icon size: 2 * size;
 	}
 
-	reflex choose_path when: final_target = nil and !needs_charging and !is_parked and !chargerbot_requested and day_start_time {
+	reflex choose_path when: final_target = nil and !needs_charging and !is_parked and charge_mode = "none" and day_start_time {
 		do select_target_path;
 	}
 
@@ -681,19 +883,19 @@ species rush_hour_taxi parent: taxi_ev {
 	reflex work_vehicle_behavior  when: is_work_car          {}
 
 	action select_target_path {
+		if (day_end_time) { return; }
 		if temp_target = nil {
 			target <- one_of(building);
 		} else {
 			target <- temp_target;
 			temp_target <- nil;
 		}
-		write target.location;
-		write target.closest_intersection;
+		if (verbose_log) { write target.location; write target.closest_intersection; }
 		location <- (intersection closest_to self).location;
 		do compute_path graph: road_network target: target.closest_intersection;
 	}
 
-	reflex go_home when: (day_end_time) {
+	reflex go_home when: day_end_time and target != home and !needs_charging {
 		target <- home;
 		do compute_path graph: road_network target: target.closest_intersection;
 	}
@@ -707,25 +909,45 @@ species rush_hour_taxi parent: taxi_ev {
 
 // ============================================================
 // SPECIES: chargerbot   (mobile charging robot / Edge server)
-// Robot sạc di động: được elecar gọi khi cần sạc (chọn theo
-// khoảng cách gần nhất), tự lái tới xe, truyền năng lượng từ
-// pin của chính nó sang xe. Sau mỗi lượt phục vụ, nó hỏi Edge
-// server (Python, qua socket TCP) xem còn đủ pin nhận job tiếp
-// hay phải quay về charging_station gần nhất để tự sạc lại.
+// Robot sạc di động: xe đang đỗ gửi yêu cầu sạc, Edge server
+// (Python, qua socket TCP) chọn robot cho từng yêu cầu
+// (dispatch_request / dispatch_response). Robot tự lái tới xe,
+// truyền năng lượng từ pin của chính nó sang xe cho tới khi xe
+// phải di chuyển (hoặc đạt SoC mục tiêu / robot cạn pin). Sau mỗi
+// lượt, nó hỏi Edge còn đủ pin nhận job tiếp hay phải quay về
+// charging_station gần nhất để tự sạc lại.
 //
 // State machine (bot_state):
-//   idle        -> đang rảnh, chờ được gọi
-//   dispatched  -> đang lái tới chỗ elecar
+//   idle        -> đang rảnh, chờ Edge phân công
+//   dispatched  -> đang lái tới chỗ elecar (client = nil: xe đã đi,
+//                  robot vẫn lái tới điểm hẹn rồi chuyển sang idle)
 //   serving     -> đang truyền năng lượng cho elecar
 //   returning   -> đang lái về charging_station để tự sạc
 //   recharging  -> đang tự sạc tại charging_station
 // ============================================================
 species chargerbot parent: vehicle skills: [network, driving] {
+	image_file my_icon <- image_file("../includes/chargerbot.png"); // Chargerbot icon
+
+	// Một aspect duy nhất (trước đây khai báo `icon` hai lần, bản sau là
+	// circle(3) quá nhỏ ở tỉ lệ thành phố nên robot gần như không nhìn thấy).
+	// Màu nền theo trạng thái để dễ quan sát robot có chạy hay không.
+	aspect icon {
+		rgb c <- (bot_state = "idle") ? #green
+			: ((bot_state = "dispatched") ? #orange
+			: ((bot_state = "serving") ? #red
+			: ((bot_state = "returning") ? #blue : #purple)));
+		draw circle(15) color: c border: #black;
+		draw my_icon size: 2 * size;
+	}
 
 	// --- Kết nối Edge (Python) ---
+	// Lưu ý: GAMA dùng CHUNG một socket cho mọi agent cùng host:port và phát
+	// mọi phản hồi tới tất cả chargerbot; mỗi bot lọc theo request_id của mình.
 	string edge_host <- "localhost";
 	int    edge_port <- 3001;
 	map<string, bool> pending_requests <- []; // request_id -> true, chỉ để biết đang chờ phản hồi nào
+	point  last_loc <- nil;                   // để cộng dồn quãng đường đã lái
+	float  distance_since_report <- 0.0;      // m, gửi lên Edge qua metrics_update
 
 	// --- Pin của chính chargerbot ---
 	float battery_level    <- 100.0; // % pin hiện tại
@@ -739,100 +961,180 @@ species chargerbot parent: vehicle skills: [network, driving] {
 	// --- Trạng thái & tác vụ hiện tại ---
 	string bot_state <- "idle"; // idle | dispatched | serving | returning | recharging
 	elecar client <- nil;
+	float job_energy <- 0.0;   // % SoC truyền cho xe trong lượt phục vụ hiện tại
 	charging_station home_station <- nil;
 	list<charging_station> all_stations <- []; // Truyền vào lúc create trong Main.gaml (chargerbot không kế thừa elecar nên không có sẵn)
 
 	init {
 		do connect to: edge_host protocol: "tcp_client" port: edge_port raw: true
 		     with_name: "Edge_" + int(self);
+		last_loc <- location;
 	}
 
 	// ------------------------------------------------------------
-	// Dispatch a mobile charging service to an EV parked at its current
-	// destination. The bot itself is the CMEI Edge client.
+	// Tính đường đi trên road_network. Skill `driving` lấy nút gần nhất làm
+	// điểm xuất phát nhưng robot được sinh ra tại vị trí trạm (không nằm trên
+	// đồ thị), nên phải "đặt" robot lên intersection gần nhất trước (giống cách
+	// rush_hour_* đang làm), nếu không robot không bám được vào đường.
+	// ------------------------------------------------------------
+	action route_to (intersection dest) {
+		intersection src <- intersection closest_to self;
+		if (src != nil) {
+			location <- src.location;
+			last_loc <- location;
+		}
+		if (dest != nil and dest != src) {
+			do compute_path graph: road_network target: dest;
+		}
+	}
+
+	action send_edge (map<string, unknown> payload) {
+		do send to: "server" contents: to_json(payload);
+	}
+
+	action report_distance {
+		if (distance_since_report > 0.0) {
+			do send_edge(["type"::"metrics_update", "bot_id"::string(int(self)),
+				"distance_delta"::distance_since_report, "state"::bot_state]);
+			distance_since_report <- 0.0;
+		}
+	}
+
+	// Ghi đè reflex `move` của vehicle: trước đây bot vừa chạy `move` (cha) vừa
+	// chạy move_to_client/move_to_station nên gọi `drive` hai lần mỗi bước.
+	reflex move when: final_target != nil and (bot_state = "dispatched" or bot_state = "returning") {
+		do drive;
+		if (last_loc != nil) {
+			distance_since_report <- distance_since_report + (last_loc distance_to location);
+		}
+		last_loc <- location;
+		if (final_target = nil) {
+			do unregister;
+		} else {
+			shift_pt <- compute_position();
+		}
+	}
+
+	// ------------------------------------------------------------
+	// Accept a job assigned by the Edge (or by the local fallback):
+	// drive to the EV parked at its destination.
 	// ------------------------------------------------------------
 	bool dispatch_to (elecar ev) {
-		if (bot_state != "idle") { return false; }
-		client    <- ev;
-		bot_state <- "dispatched";
-
-		// Keep the EV stationary while the bot is travelling to it.
+		if (bot_state != "idle" or ev = nil) { return false; }
+		if (dead(ev)) { return false; }
+		client     <- ev;
+		job_energy <- 0.0;
+		bot_state  <- "dispatched";
 		ask ev {
-			is_charging <- true;
-			chargerbot_requested <- true;
+			do on_robot_assigned(myself);
 		}
-
-		// Inform the Edge policy about this dispatch. The current GAMA-side
-		// allocator chooses the nearest idle bot; Edge learns from the request
-		// features and Cloud aggregates the resulting local weights.
-		string rid <- "chg_" + string(int(self)) + "_" + string(cycle);
-		map<string, unknown> req <- [
-			"type"::"charge_request",
-			"request_id"::rid,
-			"bot_id"::string(int(self)),
-			"vehicle_id"::string(int(ev)),
-			"vehicle_type"::(ev is taxi_ev ? "taxi_ev" : "private_ev"),
-			"vehicle_battery"::ev.battery_level,
-			"bot_battery"::battery_level,
-			"target_soc"::ev.charge_target_soc,
-			"distance"::(self distance_to ev),
-			"is_parked"::ev.is_parked
-		];
-		do send to: "server" contents: to_json(req);
-
-		do compute_path graph: road_network target: (intersection closest_to ev);
+		do route_to(intersection closest_to ev);
 		return true;
 	}
 
-	reflex move_to_client when: bot_state = "dispatched" and final_target != nil {
-		do drive;
-	}
-
 	reflex arrive_at_client when: bot_state = "dispatched" and final_target = nil {
-		bot_state <- "serving";
-	}
-
-	// Deliver energy until the vehicle's requested SoC is reached or the
-	// chargerbot itself needs to stop. For a private EV, the target is the
-	// requested customer SoC (100% by default); for taxis it is normally 70%.
-	reflex serve_client when: bot_state = "serving" {
-		if (client = nil) {
-			do finish_service(false);
-			return;
-		}
-
-		float remaining <- max(client.charge_target_soc - client.battery_level, 0.0);
-		if (remaining <= 0.0) {
-			do finish_service(true);
-			return;
-		}
-
-		float transfer <- min(discharge_rate, min(battery_level, remaining));
-		ask client {
-			battery_level <- min(100.0, battery_level + transfer);
-		}
-		battery_level <- battery_level - transfer;
-
-		if (client.battery_level >= client.charge_target_soc) {
-			do finish_service(true);
-		} else if (battery_level <= 0.0) {
-			do finish_service(false);
-		}
-	}
-
-	// `completed = true` means the requested SoC was reached. `false` means
-	// the bot had to stop early; the EV remains parked and can request another bot.
-	action finish_service (bool completed) {
+		do report_distance;
+		bool client_ok <- false;
 		if (client != nil) {
-			ask client {
-				is_charging <- false;
-				chargerbot_requested <- false;
-				needs_charging <- !completed;
+			if (!dead(client)) {
+				client_ok <- (client.assigned_bot = self and client.is_parked);
 			}
 		}
-		client    <- nil;
-		bot_state <- "idle";
-		do request_battery_check;
+		if (client_ok) {
+			bot_state <- "serving";
+			ask client {
+				charge_mode <- "robot_charging";
+				is_charging <- true;
+			}
+		} else {
+			// The EV left (or died) while the bot was on its way.
+			client <- nil;
+			bot_state <- "idle";
+			do request_battery_check;
+		}
+	}
+
+	// Deliver energy while the EV stays parked. The service stops when:
+	//   - the EV has to move (elecar.depart_destination -> finish_service("departure")),
+	//   - the EV reaches its target SoC ("target_reached"),
+	//   - the bot itself runs low ("bot_low_battery").
+	reflex serve_client when: bot_state = "serving" {
+		bool client_ok <- false;
+		if (client != nil) {
+			client_ok <- !dead(client);
+		}
+		if (!client_ok) {
+			client <- nil;
+			do finish_service("client_lost");
+		} else {
+			float remaining <- max(client.charge_target_soc - client.battery_level, 0.0);
+			float transfer <- min(discharge_rate, min(battery_level, remaining));
+			if (transfer > 0.0) {
+				ask client {
+					battery_level <- min(100.0, battery_level + transfer);
+				}
+				battery_level <- battery_level - transfer;
+				job_energy <- job_energy + transfer;
+			}
+
+			if (client.battery_level >= client.charge_target_soc) {
+				do finish_service("target_reached");
+			} else if (battery_level <= 5.0) {
+				do finish_service("bot_low_battery");
+			}
+		}
+	}
+
+	// End the current job. `reason`: target_reached | departure | bot_low_battery
+	// | station_priority | client_lost. The EV is released (it can request
+	// another bot later if it is still parked and below its threshold).
+	action finish_service (string reason) {
+		bool was_en_route <- (bot_state = "dispatched");
+		if (client != nil) {
+			if (!dead(client)) {
+				ask client {
+					do clear_robot_state;
+				}
+			}
+		}
+		client <- nil;
+
+		do send_edge([
+			"type"::"job_completed",
+			"bot_id"::string(int(self)),
+			"reason"::reason,
+			"energy_delivered"::job_energy
+		]);
+		job_energy <- 0.0;
+
+		if (was_en_route) {
+			// Job cancelled before arrival: keep driving to the meeting point
+			// (arrive_at_client turns the bot idle there) unless it must recharge.
+			if (battery_level <= 20.0) {
+				do go_recharge;
+			}
+		} else {
+			// Ưu tiên an toàn pin trước khi nhận nhiệm vụ mới.
+			if (battery_level <= 20.0) {
+				do go_recharge;
+			} else {
+				bot_state <- "idle";
+			}
+			// Luôn báo pin cho Edge: mỗi battery_check là một bước (s, a, r, s')
+			// của DQN. Nếu bot đã buộc phải về trạm, quyết định trả về sẽ bị bỏ qua.
+			do request_battery_check;
+		}
+	}
+
+	action go_recharge {
+		home_station <- all_stations with_min_of (each distance_to self);
+		if (home_station != nil) {
+			bot_state <- "returning";
+			do route_to(home_station.closest_intersection);
+		} else {
+			bot_state <- "out_of_service";
+			write "[BOT ERROR] Khong tim thay tram sac cho bot " + string(self);
+		}
 	}
 
 	action request_battery_check {
@@ -845,87 +1147,120 @@ species chargerbot parent: vehicle skills: [network, driving] {
 			"request_id"::rid,
 			"bot_id"::string(int(self)),
 			"battery_level"::battery_level,
-			"nearest_station_distance"::dist_to_nearest
+			"nearest_station_distance"::dist_to_nearest,
+			"hour_of_day"::(simulation_hour - day_hour)
 		];
-		do send to: "server" contents: to_json(req);
+		do send_edge(req);
 		pending_requests[rid] <- true;
 	}
 
+	// Edge phản hồi theo từng dòng JSON (kết thúc bằng '\n'). Vì socket dùng
+	// chung, mọi bot nhận MỌI phản hồi -> phải đọc hết hàng đợi mỗi bước
+	// (trước đây chỉ đọc 1 tin/bước nên hàng đợi dồn ứ, phản hồi đến trễ).
 	reflex fetch_edge_response when: has_more_message() {
-		message mess <- fetch_message();
-		map parsed <- map(from_json(mess.contents));
-		if (parsed["type"] = "charge_response") { return; }
-		string rid <- string(parsed["request_id"]);
-		if !(rid in pending_requests.keys) { return; }
-		remove key: rid from: pending_requests;
-
-		if (parsed["type"] = "battery_decision") {
-			string decision <- string(parsed["action"]);
-			if (decision = "return_to_base") {
-				home_station <- all_stations with_min_of (each distance_to self);
-				if (home_station != nil) {
-					bot_state <- "returning";
-					do compute_path graph: road_network target: home_station.closest_intersection;
+		loop while: has_more_message() {
+			message mess <- fetch_message();
+			map parsed <- map(from_json(string(mess.contents)));
+			string rid <- string(parsed["request_id"]);
+			if (parsed["type"] = "dispatch_response") {
+				// Robot assignments from the Edge. Whichever bot reads it applies it
+				// for the whole fleet; duplicates are ignored by batch_id.
+				ask world {
+					do apply_dispatch_response(parsed);
+				}
+			} else if (parsed["type"] = "battery_decision" and (rid in pending_requests.keys)) {
+				remove key: rid from: pending_requests;
+				// Chỉ áp dụng khi bot vẫn rảnh; nếu bot đã được giao xe khác hoặc
+				// đã tự về trạm thì quyết định này đã cũ -> bỏ qua (tránh bỏ rơi xe).
+				if (string(parsed["action"]) = "return_to_base" and bot_state = "idle") {
+					do go_recharge;
 				}
 			}
 		}
-	}
-
-	reflex move_to_station when: bot_state = "returning" and final_target != nil {
-		do drive;
 	}
 
 	reflex arrive_at_station when: bot_state = "returning" and final_target = nil {
+		do report_distance;
+		do send_edge(["type"::"recharge_start", "bot_id"::string(int(self))]);
 		if (home_station != nil) {
-			int port_rate <- home_station.find_available_port();
-			if (port_rate > 0) {
-				charge_rate <- port_rate;
-				charging_time <- 0.0;
-				ask home_station {
-					do occupy_port(port_rate);
-					charging_vehicles << myself;
-					vehicle_charged <- vehicle_charged + 1;
-				}
-				bot_state <- "recharging";
-			} else {
-				bot_state <- "recharge_wait";
-			}
-		} else {
-			bot_state <- "idle";
-		}
-	}
-
-	reflex retry_station_recharge when: bot_state = "recharge_wait" and home_station != nil {
-		int port_rate <- home_station.find_available_port();
-		if (port_rate > 0) {
-			charge_rate <- port_rate;
+			charge_rate <- 0;
+			charging_time <- 0.0;
+			// int port_rate <- home_station.find_available_port();
+			// if (port_rate > 0) {
+			// 	 charge_rate <- port_rate;
+			//	 charging_time <- 0.0;
+			//	 ask home_station {
+			//		 do occupy_port(port_rate);
+			//		 charging_vehicles << myself;
+			//		 vehicle_charged <- vehicle_charged + 1;
+			//	 }
+			//	 bot_state <- "recharging";
+			// } else {
+			//	 bot_state <- "recharge_wait";
+			// }
+			
 			ask home_station {
-				do occupy_port(port_rate);
-				charging_vehicles << myself;
+				if (!(myself in charging_vehicles)){
+					charging_vehicles << myself;
+				}
 				vehicle_charged <- vehicle_charged + 1;
 			}
-			bot_state <- "recharging";
 		}
+		bot_state <- "recharging";
 	}
+
+	// reflex retry_station_recharge when: bot_state = "recharge_wait" and home_station != nil {
+	//	int port_rate <- home_station.find_available_port();
+	//	if (port_rate > 0) {
+	//		charge_rate <- port_rate;
+	//		ask home_station {
+	//			do occupy_port(port_rate);
+	//			charging_vehicles << myself;
+	//			vehicle_charged <- vehicle_charged + 1;
+	//		}
+	//		bot_state <- "recharging";
+	//	}
+	//}
 
 	reflex self_recharge when: bot_state = "recharging" {
-		battery_level <- min(100.0, battery_level + own_charge_rate);
-		if (battery_level >= 100.0) {
-			if (home_station != nil) {
-				ask home_station {
-					do release_port(myself.charge_rate);
-					remove myself from: charging_vehicles;
-					served_customer <- served_customer + 1;
-				}
-			}
-			charge_rate <- 0;
-			bot_state <- "idle";
-			home_station <- nil;
-		}
-	}
+	    // Hồi 20 điểm phần trăm pin mỗi phút mô phỏng
+	    battery_level <- min(100.0, battery_level + own_charge_rate);
+	
+	    if (verbose_log) {
+	        write "[RECHARGE] bot=" + string(self)
+	            + " | battery=" + string(battery_level)
+	            + "% | rate=" + string(own_charge_rate);
+	    }
+	
+	    if (battery_level >= 100.0) {
+	        battery_level <- 100.0;
+	
+	        // Giải phóng cổng và cập nhật danh sách bot đang sạc
+	        if (home_station != nil) {
+	            ask home_station {
+	                // do release_port(myself.charge_rate);
+	
+	                if (myself in charging_vehicles) {
+	                    remove myself from: charging_vehicles;
+	                }
+	
+	                // served_customer <- served_customer + 1;
+	            }	
+	        }
+	
+	        charge_rate <- 0;
+	        charging_time <- 0.0;
+	        bot_state <- "idle";
+	        home_station <- nil;
 
-	aspect icon {
-		draw circle(3) color: #orange border: #black;
+	        if (verbose_log) {
+	            write "[RECHARGE COMPLETE] bot=" + string(self)
+	                + " -> idle, battery=100%";
+	        }
+	        do send_edge(["type"::"recharge_end", "bot_id"::string(int(self))]);
+	        // Kết thúc một chu kỳ tự sạc: báo pin để Edge chốt transition.
+	        do request_battery_check;
+	    }
 	}
 }
 
@@ -952,10 +1287,24 @@ species elecar parent: vehicle {
 	bool charge_home <- false;               // Legacy flag; direct home charging is disabled
 	float max_waiting_time <- 30.0;          // Legacy threshold
 
-	// --- Mobile charging service state ---
-	bool chargerbot_requested <- false;      // true while a chargerbot is assigned / on the way
-	float charge_target_soc <- 100.0;        // SoC requested by the current charging service
+	// --- Charging state machine ---
+	//   none             -> no charging activity
+	//   robot_wait       -> parked, request registered, waiting for the Edge to assign a robot
+	//   robot_assigned   -> parked, a robot is driving here
+	//   robot_charging   -> parked, a robot is transferring energy
+	//   station_heading  -> SoC too low: driving to a fixed charging_station (priority)
+	//   station_queue    -> at the station, waiting for a free port
+	//   station_charging -> at the station, charging on a port
+	string charge_mode <- "none";
+	bool chargerbot_requested -> (charge_mode = "robot_wait" or charge_mode = "robot_assigned" or charge_mode = "robot_charging");
+	chargerbot assigned_bot <- nil;          // robot serving this EV (robot_assigned / robot_charging)
+	string charge_request_id <- nil;         // key in the global pending_charge_requests map
+	int request_cycle <- -1;                 // cycle at which the current robot request was made
+	float charge_target_soc <- 100.0;        // SoC requested by the current charging session
 	bool is_parked <- false;                 // Vehicle is stationary at its current destination
+	float park_until <- -1.0;                // simulation_hour at which a dwelling vehicle must move (-1 = decided by its routine)
+	building resume_target <- nil;           // destination to resume after a station session
+	point station_trip_start <- nil;         // where the station detour started (distance statistics)
 	bool use_chargerbot_dispatch <- true;    // Truyền vào lúc create trong Main.gaml (global cùng tên không tự thấy được từ species)
 
     // ----------------------------------------------------------
@@ -969,8 +1318,8 @@ species elecar parent: vehicle {
 
     // ----------------------------------------------------------
     // Action: park at the current destination. The vehicle stays where
-    // the customer/passenger was dropped off; charging is performed by
-    // a mobile chargerbot, not by a fixed EV charging port.
+    // the customer/passenger was dropped off; while parked it may be
+    // topped up by a mobile chargerbot.
     // ----------------------------------------------------------
     action park_at_destination {
         is_parked <- true;
@@ -979,22 +1328,38 @@ species elecar parent: vehicle {
         parked_level <- -1;
     }
 
-    // Arrival at a destination creates the parking/drop-off state.
-    // Private EVs request charging when their SoC is below the configurable
-    // customer-request threshold. Taxis perform their own battery check.
-    reflex arrive_and_park when: final_target = nil and target != nil and !is_parked and day_start_time {
+    // Species-specific dwell (taxi: wait for the next booking, rush EV: random stay).
+    // Default: the vehicle's daily routine decides when it leaves.
+    action plan_dwell {
+        park_until <- -1.0;
+    }
+
+    // Arrival at a destination creates the parking state. Charging is then
+    // decided by request_charging_when_parked.
+    reflex arrive_and_park when: final_target = nil and target != nil and !is_parked and charge_mode = "none" {
         do park_at_destination;
-        if (self is private_ev) and battery_level < private_charge_request_threshold and !chargerbot_requested {
-            needs_charging <- true;
-            charge_target_soc <- private_charge_target_soc;
-            do request_charging_service;
+        do plan_dwell;
+    }
+
+    // A parked EV that is not being served decides how to charge:
+    //   SoC <= station threshold -> fixed charging_station (priority),
+    //   SoC <  request threshold -> ask the Edge for a robot.
+    reflex request_charging_when_parked when: is_parked and final_target = nil and charge_mode = "none" {
+        if (battery_level <= station_threshold()) {
+            do go_to_station;
+        } else if (use_chargerbot_dispatch and battery_level < robot_request_threshold()) {
+            do request_robot;
         }
     }
 
-    // A parked EV may leave only when its higher-level behaviour has chosen
-    // a new target and no charging service is active.
-    reflex depart_destination when: is_parked and final_target != nil and !is_charging and !needs_charging and !chargerbot_requested {
+    // The vehicle has to move: its routine chose a new destination.
+    // Any robot service (waiting, en route or charging) stops right here.
+    reflex depart_destination when: is_parked and final_target != nil {
+        if (chargerbot_requested) {
+            do end_robot_service("departure");
+        }
         is_parked <- false;
+        park_until <- -1.0;
     }
 
     // ----------------------------------------------------------
@@ -1103,82 +1468,241 @@ species elecar parent: vehicle {
     }
 
 	// --- Battery depletion death ---
-	reflex cease when: battery_level <= 0 and !is_charging and !chargerbot_requested {
+	reflex cease when: battery_level <= 0 and !is_charging {
 		lost_car_location << self.location;
 		batter_insufficient <- batter_insufficient + 1;
 		do die;
 	}
 
-	// --- Mobile charging request ---
-	action request_charging_service {
-		if (!use_chargerbot_dispatch) {
-			write "Legacy fixed-station charging is disabled by the new mobile-charging architecture.";
-			return;
-		}
-		if (chargerbot_requested or is_charging) { return; }
-
-		list<chargerbot> idle_bots <- chargerbot where (each.bot_state = "idle");
-		if (!empty(idle_bots)) {
-			chargerbot nearest_bot <- idle_bots with_min_of (each distance_to self);
-			bool accepted <- nearest_bot.dispatch_to(self);
-			if (accepted) {
-				chargerbot_requested <- true;
-				is_parked <- true;
-				return;
-			}
-		}
-		// No bot is available yet. Stay parked and retry on the next step.
-		chargerbot_requested <- false;
+	// --- Thresholds ---
+	float station_threshold {
+		return use_chargerbot_dispatch ? station_required_threshold
+			: max(station_required_threshold, baseline_station_threshold);
 	}
 
-	// Retry mobile charging while parked if the vehicle still needs energy.
-	reflex retry_charging_request when: is_parked and needs_charging and !is_charging and !chargerbot_requested and day_start_time {
-		do request_charging_service;
+	// SoC below which a parked EV asks for a robot.
+	//   taxi                          -> taxi_charge_request_threshold
+	//   private EV at an activity stop -> almost always (work, eating, leisure: any
+	//     destination other than home, at any hour), unless already near full
+	//   private EV at home            -> private_charge_request_threshold
+	float robot_request_threshold {
+		if (self is taxi_ev) {
+			return taxi_charge_request_threshold;
+		}
+		if (request_at_activity_stops and target != nil and target != home) {
+			return private_charge_target_soc - activity_request_margin;
+		}
+		return private_charge_request_threshold;
 	}
 
-	// When charging is requested/active, the EV must remain at its destination.
-	reflex move when: final_target != nil and battery_level > 0.0 {
-		if (!is_charging and !is_parked and !chargerbot_requested) {
-			do drive;
-			if (battery_level < 30.0 and !chargerbot_requested) {
-				needs_charging <- true;
-				charge_target_soc <- (self is taxi_ev) ? taxi_charge_target_soc : private_charge_target_soc;
+	float default_target_soc {
+		return (self is taxi_ev) ? taxi_charge_target_soc : private_charge_target_soc;
+	}
+
+	// ==========================================================
+	// Mobile charging (robot) — requested while parked
+	// ==========================================================
+	action request_robot {
+		charge_target_soc <- default_target_soc();
+		charge_request_id <- "req_" + name + "_" + string(cycle);
+		request_cycle <- cycle;
+		charge_mode <- "robot_wait";
+		pending_charge_requests[charge_request_id] <- self;
+	}
+
+	// Called by the chargerbot that the Edge assigned to this EV.
+	action on_robot_assigned (chargerbot bot) {
+		if (charge_request_id != nil) {
+			remove key: charge_request_id from: pending_charge_requests;
+		}
+		assigned_bot <- bot;
+		charge_mode <- "robot_assigned";
+	}
+
+	// Reset the robot-related state (called by the bot when a job ends).
+	action clear_robot_state {
+		if (charge_request_id != nil) {
+			remove key: charge_request_id from: pending_charge_requests;
+		}
+		charge_request_id <- nil;
+		assigned_bot <- nil;
+		if (charge_mode = "robot_wait" or charge_mode = "robot_assigned" or charge_mode = "robot_charging") {
+			charge_mode <- "none";
+			is_charging <- false;
+		}
+	}
+
+	// Stop the robot service from the EV side (departure, station priority).
+	action end_robot_service (string reason) {
+		if (assigned_bot != nil) {
+			if (!dead(assigned_bot)) {
+				if (assigned_bot.client = self) {
+					ask assigned_bot {
+						do finish_service(reason);
+					}
+				}
 			}
+		}
+		do clear_robot_state;
+	}
+
+	// ==========================================================
+	// Fixed charging station — priority for low-SoC EVs
+	// ==========================================================
+	action go_to_station {
+		if (chargerbot_requested) {
+			do end_robot_service("station_priority");
+		}
+		list<charging_station> free_stations <- all_stations where (each.find_available_port() > 0);
+		current_station <- empty(free_stations)
+			? (all_stations with_min_of (each distance_to self))
+			: (free_stations with_min_of (each distance_to self));
+		if (current_station = nil) {
+			write "" + self + " khong tim thay charging station";
+		} else {
+			// A parked taxi just picks a new fare afterwards; other EVs resume their trip.
+			resume_target <- (is_parked and (self is taxi_ev)) ? nil : target;
+			is_parked <- false;
+			park_until <- -1.0;
+			needs_charging <- true;
+			charge_mode <- "station_heading";
+			charge_target_soc <- min(default_target_soc(), station_charge_target_soc);
+			station_trip_start <- location;
+			do compute_path graph: road_network target: current_station.closest_intersection;
+		}
+	}
+
+	reflex reach_station when: charge_mode = "station_heading" and final_target = nil {
+		bool station_ok <- false;
+		if (current_station != nil) {
+			station_ok <- !dead(current_station);
+		}
+		if (!station_ok) {
+			charge_mode <- "none";
+			needs_charging <- false;
+		} else {
+			float trip <- (station_trip_start = nil) ? 0.0 : (station_trip_start distance_to current_station.location);
+			ask current_station {
+				travel_periods << trip;
+				total_distance_travel <- sum(travel_periods);
+			}
+			traveled_customer <- traveled_customer + 1;
+			waiting_time <- 0.0;
+			do try_station_port;
+		}
+	}
+
+	// FIFO: only the head of the station queue may take a port that frees up.
+	action try_station_port {
+		int rate <- current_station.find_available_port();
+		bool my_turn <- empty(current_station.ev_queue) or (first(current_station.ev_queue) = self);
+		if (rate > 0 and my_turn) {
+			charge_rate <- rate;
+			is_charging <- true;
+			charge_mode <- "station_charging";
+			ask current_station {
+				do ev_start(myself, rate);
+			}
+		} else if (charge_mode != "station_queue") {
+			charge_mode <- "station_queue";
+			ask current_station {
+				do ev_enqueue(myself);
+			}
+		}
+	}
+
+	reflex retry_station_port when: charge_mode = "station_queue" {
+		bool station_ok <- false;
+		if (current_station != nil) {
+			station_ok <- !dead(current_station);
+		}
+		if (!station_ok) {
+			charge_mode <- "none";
+			needs_charging <- false;
+		} else {
+			do try_station_port;
+		}
+	}
+
+	// kW × 1 min per step -> kWh -> % of the battery capacity
+	reflex station_charge when: charge_mode = "station_charging" {
+		battery_level <- min(100.0, battery_level + charge_rate / 60.0 / ev_battery_capacity_kwh * 100.0);
+		if (battery_level >= charge_target_soc) {
+			do finish_station_charging;
+		}
+	}
+
+	action finish_station_charging {
+		if (current_station != nil) {
+			if (!dead(current_station)) {
+				ask current_station {
+					do ev_stop(myself);
+				}
+			}
+		}
+		is_charging <- false;
+		charge_rate <- 0;
+		needs_charging <- false;
+		charge_mode <- "none";
+		current_station <- nil;
+
+		building next <- day_end_time ? home : resume_target;
+		resume_target <- nil;
+		if (next != nil) {
+			target <- next;
+			do compute_path graph: road_network target: next.closest_intersection;
+		}
+		// next = nil (taxi): its choose_path / dwell logic picks the next fare.
+	}
+
+	// --- Driving ---
+	reflex move when: final_target != nil and battery_level > 0.0 and !is_parked and !is_charging {
+		do drive;
+		if (final_target = nil) {
+			do unregister;
+		} else {
 			shift_pt <- compute_position();
 		}
+		// SoC fell to the station threshold on the road: go straight to a station.
+		if (charge_mode = "none" and battery_level <= station_threshold()) {
+			do go_to_station;
+		}
 	}
 
-	// Legacy fixed-station action is intentionally disabled for EVs.
+	// Compatibility stubs for old callers.
 	action select_charging_station {
-		write "select_charging_station is disabled for EVs: chargerbots perform all mobile charging.";
+		do go_to_station;
 	}
 
 	action start_charging {
-		// Kept as a compatibility stub for old callers.
-		needs_charging <- true;
-		if (charge_target_soc <= battery_level) { charge_target_soc <- private_charge_target_soc; }
-		do request_charging_service;
+		if (charge_mode = "none") {
+			if (battery_level <= station_threshold() or !use_chargerbot_dispatch) {
+				do go_to_station;
+			} else if (is_parked) {
+				do request_robot;
+			}
+		}
 	}
 
 	// Direct home/public-port charging is removed from the EV model.
 	reflex charge_at_home when: false {}
 	reflex day_end_charge when: false {}
 
-	// Mobile charging itself is performed by chargerbot; this reflex only
-	// records the service as active while the bot is attached.
+	// Counts charging duration (robot or station).
 	reflex charging when: is_charging {
 		charging_time <- charging_time + step;
 	}
 
 	action stop_charging {
-		is_charging <- false;
-		needs_charging <- false;
-		chargerbot_requested <- false;
-		charge_rate <- 0;
+		if (charge_mode = "station_charging" or charge_mode = "station_queue") {
+			do finish_station_charging;
+		} else if (chargerbot_requested) {
+			do end_robot_service("departure");
+		}
 	}
 
 	// Passive battery drain while the EV is actually driving.
-	reflex consume_battery when: battery_level > 0.0 and !is_charging and !is_parked and !chargerbot_requested and day_start_time and final_target != nil {
+	reflex consume_battery when: battery_level > 0.0 and !is_charging and !is_parked and day_start_time and final_target != nil {
 		battery_level <- max(battery_level - rnd(bat_cons_min, bat_cons_max), 0);
 	}
 
@@ -1213,26 +1737,19 @@ species taxi_ev parent: elecar {
 		draw my_icon size: 2 * size;
 	}
 
-	// After every passenger drop-off, the taxi is considered parked at the
-	// destination. It checks SoC before accepting another trip.
-	reflex taxi_dropoff_battery_check when: is_parked and !is_charging and !chargerbot_requested and day_start_time {
-		if (battery_level < taxi_charge_request_threshold) {
-			needs_charging <- true;
-			charge_target_soc <- taxi_charge_target_soc;
-			do request_charging_service;
-		} else {
-			needs_charging <- false;
-			is_parked <- false;
-			do select_target_path;
-		}
+	// After every drop-off the taxi parks and waits for its next booking.
+	// While waiting it may be topped up by a robot (elecar.request_charging_when_parked);
+	// when the booking comes the taxi leaves and the robot stops (depart_destination).
+	action plan_dwell {
+		park_until <- simulation_hour + rnd(taxi_wait_min, taxi_wait_max) / 60.0;
 	}
 
-	reflex taxi_resume_after_charge when: is_parked and !is_charging and !chargerbot_requested and !needs_charging and battery_level >= taxi_charge_target_soc and day_start_time {
-		is_parked <- false;
+	reflex taxi_next_booking when: is_parked and !needs_charging and day_start_time and park_until >= 0 and simulation_hour >= park_until {
+		park_until <- -1.0;
 		do select_target_path;
 	}
 
-	reflex choose_path when: final_target = nil and !needs_charging and !is_parked and !chargerbot_requested and day_start_time {
+	reflex choose_path when: final_target = nil and !needs_charging and !is_parked and charge_mode = "none" and day_start_time {
 		do select_target_path;
 	}
 
@@ -1247,15 +1764,14 @@ species taxi_ev parent: elecar {
 			target <- temp_target;
 			temp_target <- nil;
 		}
-		write target.location;
-		write target.closest_intersection;
+		if (verbose_log) { write target.location; write target.closest_intersection; }
 		location <- (intersection closest_to self).location;
 		do compute_path graph: road_network target: target.closest_intersection;
 	}
 
-	reflex go_home when: day_end_time and !is_charging and !chargerbot_requested {
+	// End of shift: head home (a robot serving the parked taxi stops on departure).
+	reflex go_home when: day_end_time and target != home and !needs_charging {
 		target <- home;
-		if (is_parked) { is_parked <- false; }
 		if (target != nil) { do compute_path graph: road_network target: target.closest_intersection; }
 	}
 }

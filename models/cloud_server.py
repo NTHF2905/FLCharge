@@ -230,20 +230,43 @@ def handle_edge(conn, addr):
 
     buffer = ""
     with conn:
-        conn.settimeout(10)
+        conn.settimeout(15)
+
+        # Doc den khi nhan du mot JSON ket thuc bang newline
+        buffer = bytearray()
+
         try:
-            data = conn.recv(MAX_REPORT_BYTES)
+            while len(buffer) < MAX_REPORT_BYTES:
+                chunk = conn.recv(
+                    min(65536, MAX_REPORT_BYTES - len(buffer))
+                )
+
+                if not chunk:
+                    break
+
+                buffer.extend(chunk)
+
+                if b"\n" in buffer:
+                    break
+
         except socket.timeout:
-            return
-        if not data:
-            return
-        buffer += data.decode("utf-8", errors="ignore")
-        messages, _ = parse_json_stream(buffer)
-        if not messages:
-            print(f"[cloud] không parse được dữ liệu từ {addr}")
+            print(f"[cloud] timeout khi doc du lieu tu {addr}")
             return
 
-        report = messages[0]
+        if not buffer:
+            print(f"[cloud] ket noi rong tu {addr}")
+            return
+
+        # Chi xu ly thong diep JSON dau tien
+        raw_message = bytes(buffer).split(b"\n", 1)[0]
+
+        try:
+            report = json.loads(raw_message.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            print(f"[cloud] JSON loi tu {addr}: {e}")
+            print(f"[cloud] bytes nhan duoc: {len(buffer)}")
+            return
+
         msg_type = report.get("type", "")
 
         # ---- stats_query: client muốn xem trạng thái cloud ----
@@ -259,7 +282,8 @@ def handle_edge(conn, addr):
                     "dqn_stats": aggregate_dqn_stats(edge_reports),
                     "bot_metrics": aggregate_bot_metrics(edge_reports),
                 }
-            conn.sendall(json.dumps(resp).encode("utf-8"))
+            response = json.dumps(resp, separators=(",", ":")) + "\n"
+            conn.sendall(response.encode("utf-8"))
             return
 
         # ---- edge_report: đường dẫn chính ----
@@ -306,7 +330,8 @@ def handle_edge(conn, addr):
             "dqn_version": dv_snap,
             "n_edges": len(edge_reports),
         }
-        conn.sendall(json.dumps(update).encode("utf-8"))
+        # Edge đọc tới '\n' -> luôn kết thúc message bằng newline.
+        conn.sendall((json.dumps(update, separators=(",", ":")) + "\n").encode("utf-8"))
 
     maybe_print_stats()
 
